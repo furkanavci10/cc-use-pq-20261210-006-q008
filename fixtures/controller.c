@@ -45,6 +45,13 @@ struct recorder {
     struct slot slots[CAPACITY];
 };
 
+enum { BACKUP_CAPACITY = 32 };
+
+struct recorder16 {
+    struct header head;
+    struct slot slots[BACKUP_CAPACITY];
+};
+
 _Static_assert(sizeof(struct header) == 40, "header layout");
 _Static_assert(sizeof(struct slot) == 40, "slot layout");
 _Static_assert(offsetof(struct slot, checksum) == 32, "slot CRC");
@@ -99,6 +106,103 @@ static int snapshot(struct recorder *rec, const char *path, uint32_t tick) {
     return fclose(file) == 0 && complete;
 }
 
+static void observe16(struct recorder16 *rec, uint32_t tick, uint16_t port, uint16_t bits,
+                      uint16_t fault, uint16_t amps, uint32_t session, int32_t watts) {
+    uint32_t seq = ++rec->head.cursor;
+    struct slot *row = &rec->slots[(seq - 1) % BACKUP_CAPACITY];
+    row->begin = 2 * seq - 1;
+    row->sequence = seq;
+    row->tick = tick;
+    row->port = port;
+    row->bits = bits;
+    row->fault = fault;
+    row->available_amps = amps;
+    row->session = session;
+    row->meter_watts = watts;
+    row->reserved = 0;
+    row->checksum = checksum(&row->sequence, 28);
+    row->end = 2 * seq;
+    row->begin = row->end;
+}
+
+static void idle16(struct recorder16 *rec, uint32_t tick, uint16_t port) {
+    observe16(rec, tick, port, IDLE, 0, port == 2 ? 32 : 80, 0, 0);
+}
+
+static int snapshot16(struct recorder16 *rec, const char *path, uint32_t tick) {
+    rec->head.capture_tick = tick;
+    rec->head.begin = rec->head.end = rec->head.cursor * 2;
+    rec->head.checksum = checksum(&rec->head, 32);
+    FILE *file = fopen(path, "wb");
+    if (file == NULL) {
+        fprintf(stderr, "open %s: %s\n", path, strerror(errno));
+        return 0;
+    }
+    int complete = fwrite(rec, sizeof *rec, 1, file) == 1;
+    return fclose(file) == 0 && complete;
+}
+
+/* 备用枪维护—恢复—再次维护—再恢复，恢复窗口短于保留通知的有效期。 */
+static int run_backup(char **argv) {
+    struct recorder16 *rec = mmap(NULL, sizeof *rec, PROT_READ | PROT_WRITE,
+                                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (rec == MAP_FAILED) {
+        return 3;
+    }
+    memcpy(rec->head.magic, "BAYR", 4);
+    rec->head.abi = 1;
+    rec->head.stride = sizeof(struct slot);
+    rec->head.capacity = BACKUP_CAPACITY;
+    rec->head.boot = BOOT;
+    idle16(rec, 10, 1);
+    idle16(rec, 12, 2);
+    observe16(rec, 13, 3, IDLE | 32, 0, 80, 0, 0);
+    idle16(rec, 18, 1);
+    observe16(rec, 19, 3, IDLE | 32, 0, 80, 0, 0);
+    idle16(rec, 20, 2);
+    idle16(rec, 24, 1);
+    idle16(rec, 25, 2);
+    idle16(rec, 26, 3);
+    idle16(rec, 28, 1);
+    idle16(rec, 30, 2);
+    idle16(rec, 31, 3);
+    idle16(rec, 33, 1);
+    idle16(rec, 34, 2);
+    idle16(rec, 36, 3);
+    idle16(rec, 37, 1);
+    idle16(rec, 38, 2);
+    observe16(rec, 39, 1, IDLE | 32, 0, 80, 0, 0);
+    if (!snapshot16(rec, argv[2], 40)) {
+        return 4;
+    }
+    observe16(rec, 40, 3, IDLE, 0, 80, 0, 0);
+    idle16(rec, 41, 2);
+    observe16(rec, 43, 1, IDLE | 32, 0, 80, 0, 0);
+    idle16(rec, 44, 3);
+    observe16(rec, 46, 3, IDLE | 32, 0, 80, 0, 0);
+    idle16(rec, 47, 1);
+    idle16(rec, 48, 2);
+    idle16(rec, 49, 1);
+    idle16(rec, 50, 2);
+    idle16(rec, 52, 3);
+    idle16(rec, 53, 1);
+    idle16(rec, 54, 2);
+    idle16(rec, 56, 3);
+    idle16(rec, 57, 1);
+    idle16(rec, 58, 2);
+    idle16(rec, 60, 3);
+    if (!snapshot16(rec, argv[3], 62)) {
+        return 5;
+    }
+    idle16(rec, 62, 1);
+    idle16(rec, 63, 3);
+    idle16(rec, 64, 2);
+    if (!snapshot16(rec, argv[4], 100)) {
+        return 6;
+    }
+    return munmap(rec, sizeof *rec) == 0 ? 0 : 7;
+}
+
 int main(int argc, char **argv) {
     if (argc != 5) {
         return 2;
@@ -106,6 +210,10 @@ int main(int argc, char **argv) {
     int nominal = strcmp(argv[1], "nominal") == 0;
     int torn = strcmp(argv[1], "torn") == 0;
     int repaired = strcmp(argv[1], "repaired") == 0;
+    int backup = strcmp(argv[1], "backup") == 0;
+    if (backup) {
+        return run_backup(argv);
+    }
     if (!nominal && !torn && !repaired && strcmp(argv[1], "fault") != 0) {
         return 2;
     }

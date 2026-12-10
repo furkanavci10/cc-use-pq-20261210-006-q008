@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { compileController, makeStation } from './station.js';
+import { compileController, makeStation, makeBackupStation,
+  backupVisits, backupReassignments } from './station.js';
 
 function cli(...args) {
   const result = spawnSync(process.execPath, ['bin/station-audit.js', ...args], {
@@ -40,10 +41,34 @@ try {
   const recovered = cli('summary', repaired);
   assert.equal(recovered.controller.missing, 0);
   assert.equal(recovered.controller.unusableCopies[0].reason, 'torn-slot');
+  const backup = join(work, 'backup');
+  await makeBackupStation(executable, backup);
+  const backupReport = join(work, 'backup-report.json');
+  const backupReceipt = cli('audit', backup, backupReport);
+  const visitPath = join(work, 'backup-visits.ndjson');
+  const holdPath = join(work, 'backup-holds.ndjson');
+  const toNdjson = (rows) => rows.map((row) => JSON.stringify(row)).join('\n') + '\n';
+  await writeFile(visitPath, toNdjson(backupVisits()));
+  await writeFile(holdPath, toNdjson(backupReassignments()));
+  const review = cli('reassign', backupReport, visitPath, holdPath);
+  const holdById = new Map(review.holds.map((hold) => [hold.id, hold]));
+  assert.equal(holdById.get('hold-a').status, 'honored');
+  assert.equal(holdById.get('hold-a').backupUsable, true);
+  assert.equal(holdById.get('hold-b').status, 'superseded-by-commitment');
+  assert.equal(holdById.get('hold-b').excludedBy, 'hold-a');
+  assert.equal(holdById.get('hold-c').status, 'notification-unconfirmed');
+  assert.equal(holdById.get('hold-d').status, 'recovery-window-closed');
+  assert.equal(holdById.get('hold-h').status, 'owner-timeout');
+  assert.equal(holdById.get('hold-e').status, 'committed-awaiting-arrival');
+  assert.equal(cli('verify', backupReport, backup, backupReceipt.sha256).replayed, true);
+  const firstCar = review.visits.find(({ id }) => id === 'trip-a');
+  assert.equal(firstCar.recoveredWithoutNotice.notified, false);
   console.log(JSON.stringify({
     confirmed: visible,
     uncertain: unavailable,
     recovered: { missing: recovered.controller.missing, candidates: recovered.controller.committed },
+    reassignment: review.counts,
+    firstCar: { backupUsable: firstCar.backupUsable, reason: firstCar.reason },
     verified: receipt.sha256,
   }, null, 2));
 } finally {

@@ -4,6 +4,7 @@ import { publishReport, readReport, verifyReport } from '../audit/report-file.js
 import { qualityWindow } from '../audit/quality.js';
 import { tracePoint } from '../audit/trace.js';
 import { parseVisits, reviewVisits } from '../station/visits.js';
+import { parseReassignments, reviewReassignments } from '../station/reassignments.js';
 import { MAX_GATEWAY, readLocal } from '../recorder/contract.js';
 
 const HELP = [
@@ -15,6 +16,7 @@ const HELP = [
   '  verify <报告路径> <采集包目录> [预期摘要]',
   '  quality <报告路径> <ac|dc|all> <起点> <终点>',
   '  visits <报告路径> <到场 NDJSON 路径>',
+  '  reassign <报告路径> <到场 NDJSON 路径> <改派 NDJSON 路径>',
 ].join('\n');
 
 function ordinal(value) {
@@ -71,6 +73,15 @@ const commands = {
       const saved = await readReport(report);
       const input = parseVisits(await readLocal(visits, MAX_GATEWAY));
       return reviewVisits(saved.report, input);
+    },
+  },
+  reassign: {
+    sizes: [3],
+    async invoke([report, visits, reassignments]) {
+      const saved = await readReport(report);
+      const visitInput = parseVisits(await readLocal(visits, MAX_GATEWAY));
+      const holdInput = parseReassignments(await readLocal(reassignments, MAX_GATEWAY));
+      return reviewReassignments(saved.report, visitInput, holdInput);
     },
   },
   verify: {

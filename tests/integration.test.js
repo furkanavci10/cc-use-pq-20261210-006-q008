@@ -4,12 +4,14 @@ import { after, before, test } from 'node:test';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { compileController, gatewayRows, makeStation, writeManifest } from '../fixtures/station.js';
+import { compileController, gatewayRows, makeStation, writeManifest,
+  makeBackupStation, backupVisits, backupReassignments, writeNdjson } from '../fixtures/station.js';
 import { explain, inspectBundle } from '../audit/inspection.js';
 import { qualityWindow } from '../audit/quality.js';
 import { publishReport, readReport, verifyReport } from '../audit/report-file.js';
 import { tracePoint } from '../audit/trace.js';
 import { parseVisits, reviewVisits } from '../station/visits.js';
+import { parseReassignments, reviewReassignments } from '../station/reassignments.js';
 import { sha256 } from '../recorder/contract.js';
 
 let work;
@@ -225,4 +227,139 @@ test('到场重放输入与摘要边界通过普通命令办理', async () => {
   assert.throws(() => parseVisits(ndjson([visit('late', 28, 27)])), /到场时间/);
   await writeFile(visitPath, 'malformed\n');
   assert.match(cli(1, 'visits', reportPath, visitPath), /第 1 行不是有效 JSON/);
+});
+
+test('备用改派按通知、确认、到场到兑现或释放给出唯一承诺结论', async () => {
+  const directory = join(work, 'backup');
+  await makeBackupStation(executable, directory);
+  const report = await inspectBundle(directory);
+  const visitInput = parseVisits(ndjson(backupVisits()));
+  const holdInput = parseReassignments(ndjson(backupReassignments()));
+  const result = reviewReassignments(report, visitInput, holdInput);
+  const byId = new Map(result.holds.map((hold) => [hold.id, hold]));
+  const byVisit = new Map(result.visits.map((visit) => [visit.id, visit]));
+  assert.deepEqual(result.counts, {
+    'committed-awaiting-arrival': 1,
+    honored: 1,
+    'owner-timeout': 1,
+    'notification-unconfirmed': 1,
+    'recovery-window-closed': 1,
+    'superseded-by-commitment': 1,
+  });
+  const first = byId.get('hold-a');
+  assert.equal(first.status, 'honored');
+  assert.equal(first.backupUsable, true);
+  assert.equal(first.owner, true);
+  assert.equal(first.excludedBy, null);
+  assert.equal(first.confirmation.inTime, true);
+  assert.equal(first.confirmation.noticeActiveAtArrival, true);
+  assert.equal(first.spare.site.state, 'available');
+  assert.equal(first.spare.platform.receipt, 's-free');
+  const second = byId.get('hold-b');
+  assert.equal(second.status, 'superseded-by-commitment');
+  assert.equal(second.owner, false);
+  assert.equal(second.excludedBy, 'hold-a');
+  assert.equal(second.confirmation.inTime, true);
+  assert.equal(second.reason, 'commitment-already-held');
+  assert.equal(byVisit.get('trip-b').backupUsable, false);
+  const unconfirmed = byId.get('hold-c');
+  assert.equal(unconfirmed.status, 'notification-unconfirmed');
+  assert.equal(unconfirmed.confirmedAt, null);
+  assert.equal(unconfirmed.reason, 'confirmation-never-received');
+  const closed = byId.get('hold-d');
+  assert.equal(closed.status, 'recovery-window-closed');
+  assert.equal(closed.owner, true);
+  assert.equal(closed.spare.site.state, 'blocked');
+  assert.equal(closed.spare.site.reason, 'hardware-disabled');
+  const overdue = byId.get('hold-h');
+  assert.equal(overdue.status, 'owner-timeout');
+  assert.equal(overdue.reason, 'arrival-after-commitment-expired');
+  assert.equal(overdue.confirmation.noticeActiveAtArrival, false);
+  assert.equal(overdue.spare.site.state, 'available');
+  const pending = byId.get('hold-e');
+  assert.equal(pending.status, 'committed-awaiting-arrival');
+  assert.equal(pending.arrival, null);
+  assert.equal(pending.spare, null);
+});
+
+test('同一承诺在重复复验中保持唯一，后来空闲与过期确认不能并占', async () => {
+  const directory = join(work, 'backup-repeat');
+  await makeBackupStation(executable, directory);
+  const report = await inspectBundle(directory);
+  const visitInput = parseVisits(ndjson(backupVisits()));
+  const holdInput = parseReassignments(ndjson([...backupReassignments(), ...backupReassignments()]));
+  assert.equal(holdInput.retries, 6);
+  const first = reviewReassignments(report, visitInput, holdInput);
+  const second = reviewReassignments(report, visitInput, holdInput);
+  assert.equal(JSON.stringify(first), JSON.stringify(second));
+  const owner = first.holds.filter(({ owner }) => owner).map(({ id }) => id);
+  assert.deepEqual(owner, ['hold-a', 'hold-d', 'hold-h', 'hold-e']);
+  assert.deepEqual(first.holds.map(({ id, excludedBy }) => [id, excludedBy]),
+    [['hold-a', null], ['hold-b', 'hold-a'], ['hold-c', null], ['hold-d', null],
+      ['hold-h', null], ['hold-e', null]]);
+});
+
+test('原枪恢复却未通知首车，来件证据可经 explain 与 trace 回查', async () => {
+  const directory = join(work, 'backup-evidence');
+  await makeBackupStation(executable, directory);
+  const report = await inspectBundle(directory);
+  const visitInput = parseVisits(ndjson(backupVisits()));
+  const holdInput = parseReassignments(ndjson(backupReassignments()));
+  const result = reviewReassignments(report, visitInput, holdInput);
+  const tripA = result.visits.find(({ id }) => id === 'trip-a');
+  assert.equal(tripA.recoveredWithoutNotice.available, true);
+  assert.equal(tripA.recoveredWithoutNotice.notified, false);
+  assert.equal(tripA.recoveredWithoutNotice.platform.status, 'unknown');
+  assert.equal(tripA.originalAtArrival.site.state, 'blocked');
+  const misdirected = explain(report, 'north-dc', 45);
+  assert.equal(misdirected.classification, 'false-free');
+  assert.equal(misdirected.site.reason, 'hardware-disabled');
+  const hidden = explain(report, 'north-dc', 60);
+  assert.equal(hidden.classification, 'platform-unknown');
+  assert.equal(hidden.site.state, 'available');
+  assert.equal(hidden.platform.status, 'unknown');
+  const traced = await tracePoint(report, directory, 'spare-dc', 38);
+  assert.equal(traced.sources.publication.offer.message.id, 's-free');
+  assert.equal(traced.sources.frame.availableAmps, 80);
+  const closed = await tracePoint(report, directory, 'spare-dc', 47);
+  assert.equal(closed.site.state, 'blocked');
+  assert.equal(closed.platform.receipt.id, 's-free');
+  const publishedOffline = await tracePoint(report, directory, 'spare-dc', 49);
+  assert.equal(publishedOffline.site.state, 'blocked');
+  assert.equal(publishedOffline.platform.receipt.id, 's-offline');
+  const visitsReport = reviewVisits(report, visitInput);
+  const tripB = visitsReport.results.find(({ id }) => id === 'trip-b');
+  assert.deepEqual(tripB.alternatives.map(({ port }) => port), ['spare-dc']);
+  const tripH = visitsReport.results.find(({ id }) => id === 'trip-h');
+  assert.deepEqual(tripH.alternatives, []);
+});
+
+test('改派复办经普通命令读取本地合成记录并拒绝重复行程与非法时序', async () => {
+  const directory = join(work, 'backup-cli');
+  await makeBackupStation(executable, directory);
+  const reportPath = join(work, 'backup-report.json');
+  const visitPath = join(work, 'backup-visits.ndjson');
+  const holdPath = join(work, 'backup-holds.ndjson');
+  cli(0, 'audit', directory, reportPath);
+  await writeNdjson(work, 'backup-visits.ndjson', backupVisits());
+  await writeNdjson(work, 'backup-holds.ndjson', backupReassignments());
+  const result = cli(0, 'reassign', reportPath, visitPath, holdPath);
+  assert.equal(result.station, 'backup-rehearsal');
+  assert.equal(result.counts.honored, 1);
+  assert.deepEqual(result.visits.map(({ id, backupUsable }) =>
+    [id, backupUsable]), [['trip-a', true], ['trip-b', false], ['trip-c', false],
+    ['trip-d', false], ['trip-h', false]]);
+  const duplicate = [...backupReassignments(),
+    { ...backupReassignments()[0], confirmedAt: 27 }];
+  await writeNdjson(work, 'dup-holds.ndjson', duplicate);
+  assert.match(cli(1, 'reassign', reportPath, visitPath, join(work, 'dup-holds.ndjson')).toString(),
+    /对应不同的承诺事实/);
+  const twoHolds = [...backupReassignments(), { ...backupReassignments()[1], id: 'hold-x' }];
+  await writeNdjson(work, 'two-holds.ndjson', twoHolds);
+  assert.match(cli(1, 'reassign', reportPath, visitPath, join(work, 'two-holds.ndjson')).toString(),
+    /存在多份改派记录/);
+  const lateConfirm = backupReassignments().map((hold) => hold.id === 'hold-a'
+    ? { ...hold, confirmedAt: null } : hold);
+  const parsed = parseReassignments(ndjson(lateConfirm));
+  assert.equal(parsed.holds[0].confirmedAt, null);
 });
